@@ -1,0 +1,298 @@
+name: build
+on: [push, workflow_dispatch]
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Generate project
+        run: |
+          mkdir -p app/src/main/java/com/shake/fall app/src/main/assets
+
+          cat > settings.gradle <<'EOF'
+          pluginManagement {
+              repositories { google(); mavenCentral(); gradlePluginPortal() }
+          }
+          dependencyResolutionManagement {
+              repositories { google(); mavenCentral(); maven { url 'https://api.xposed.info/' } }
+          }
+          include ':app'
+          EOF
+
+          cat > app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.7.3' }
+          android {
+              namespace 'com.shake.fall'
+              compileSdk 35
+              defaultConfig {
+                  applicationId 'com.shake.fall'
+                  minSdk 29
+                  targetSdk 35
+                  versionCode 1
+                  versionName '0.1'
+              }
+          }
+          dependencies { compileOnly 'de.robv.android.xposed:api:82' }
+          EOF
+
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <application android:label="ShakeFall">
+                  <meta-data android:name="xposedmodule" android:value="true"/>
+                  <meta-data android:name="xposeddescription" android:value="Shake to drop icons"/>
+                  <meta-data android:name="xposedminversion" android:value="82"/>
+                  <meta-data android:name="xposedscope" android:value="com.bbk.launcher2"/>
+              </application>
+          </manifest>
+          EOF
+
+          echo 'com.shake.fall.Hook' > app/src/main/assets/xposed_init
+
+          cat > app/src/main/java/com/shake/fall/Hook.java <<'EOF'
+          package com.shake.fall;
+
+          import android.app.Activity;
+          import android.content.Context;
+          import android.hardware.Sensor;
+          import android.hardware.SensorEvent;
+          import android.hardware.SensorEventListener;
+          import android.hardware.SensorManager;
+          import android.os.SystemClock;
+          import android.view.Choreographer;
+          import android.view.View;
+          import android.view.ViewGroup;
+          import android.view.ViewParent;
+
+          import java.util.ArrayList;
+          import java.util.List;
+          import java.util.Random;
+
+          import de.robv.android.xposed.IXposedHookLoadPackage;
+          import de.robv.android.xposed.XC_MethodHook;
+          import de.robv.android.xposed.XposedBridge;
+          import de.robv.android.xposed.XposedHelpers;
+          import de.robv.android.xposed.callbacks.XC_LoadPackage;
+
+          public class Hook implements IXposedHookLoadPackage {
+
+              @Override
+              public void handleLoadPackage(XC_LoadPackage.LoadPackageParam p) {
+                  if (!p.packageName.equals("com.bbk.launcher2")) return;
+                  XposedBridge.log("ShakeFall: loaded");
+
+                  XposedHelpers.findAndHookMethod(Activity.class, "onResume", new XC_MethodHook() {
+                      @Override
+                      protected void afterHookedMethod(MethodHookParam m) {
+                          Activity a = (Activity) m.thisObject;
+                          Object old = XposedHelpers.getAdditionalInstanceField(a, "fall");
+                          if (old != null) ((Faller) old).stop();
+                          Faller f = new Faller(a);
+                          XposedHelpers.setAdditionalInstanceField(a, "fall", f);
+                          f.start();
+                      }
+                  });
+
+                  XposedHelpers.findAndHookMethod(Activity.class, "onPause", new XC_MethodHook() {
+                      @Override
+                      protected void beforeHookedMethod(MethodHookParam m) {
+                          Object f = XposedHelpers.getAdditionalInstanceField(m.thisObject, "fall");
+                          if (f != null) ((Faller) f).stop();
+                      }
+                  });
+              }
+
+              static class Body {
+                  View v;
+                  float x, y, vx, vy, spin, floor, minX, maxX;
+                  float startX, startY, startR;
+              }
+
+              static class Faller implements SensorEventListener, Choreographer.FrameCallback {
+                  final Activity act;
+                  final SensorManager sm;
+                  final float dp;
+                  final List<Body> bodies = new ArrayList<>();
+                  final Random rnd = new Random();
+                  float tiltX;
+                  long lastShake, fallStart, lastFrame;
+
+                  Faller(Activity a) {
+                      act = a;
+                      sm = (SensorManager) a.getSystemService(Context.SENSOR_SERVICE);
+                      dp = a.getResources().getDisplayMetrics().density;
+                  }
+
+                  void start() {
+                      Sensor s = sm.getDefaultSensor(Sensor.TYPE_ACCELEROMETER);
+                      sm.registerListener(this, s, SensorManager.SENSOR_DELAY_GAME);
+                  }
+
+                  void stop() {
+                      sm.unregisterListener(this);
+                      restore();
+                  }
+
+                  @Override
+                  public void onSensorChanged(SensorEvent e) {
+                      float x = e.values[0], y = e.values[1], z = e.values[2];
+                      tiltX = -x;
+                      double g = Math.sqrt(x * x + y * y + z * z) / SensorManager.GRAVITY_EARTH;
+                      long now = SystemClock.uptimeMillis();
+                      if (g > 2.2 && now - lastShake > 1000) {
+                          lastShake = now;
+                          if (bodies.isEmpty()) drop(); else restore();
+                      }
+                  }
+
+                  @Override
+                  public void onAccuracyChanged(Sensor s, int acc) {}
+
+                  void drop() {
+                      View root = act.getWindow().getDecorView();
+                      List<View> icons = new ArrayList<>();
+                      find(root, icons);
+                      XposedBridge.log("ShakeFall: icons found " + icons.size());
+                      if (icons.isEmpty()) {
+                          dump(root, 0);
+                          return;
+                      }
+                      for (View v : icons) {
+                          int[] pos = new int[2];
+                          v.getLocationInWindow(pos);
+                          Body b = new Body();
+                          b.v = v;
+                          b.startX = v.getTranslationX();
+                          b.startY = v.getTranslationY();
+                          b.startR = v.getRotation();
+                          b.x = b.startX;
+                          b.y = b.startY;
+                          b.floor = b.startY + Math.max(0, root.getHeight() - pos[1] - v.getHeight() - 24 * dp);
+                          b.minX = b.startX - pos[0];
+                          b.maxX = b.startX + (root.getWidth() - pos[0] - v.getWidth());
+                          b.vx = (rnd.nextFloat() - 0.5f) * 300 * dp;
+                          b.vy = -rnd.nextFloat() * 200 * dp;
+                          b.spin = (rnd.nextFloat() - 0.5f) * 240;
+                          unclip(v);
+                          bodies.add(b);
+                      }
+                      fallStart = SystemClock.uptimeMillis();
+                      lastFrame = 0;
+                      Choreographer.getInstance().postFrameCallback(this);
+                  }
+
+                  void find(View v, List<View> out) {
+                      if (!v.isShown()) return;
+                      String n = v.getClass().getName().toLowerCase();
+                      int w = v.getWidth(), h = v.getHeight();
+                      boolean sized = w > 40 * dp && w < 140 * dp && h > 40 * dp && h < 180 * dp;
+                      int[] pos = new int[2];
+                      v.getLocationInWindow(pos);
+                      int screen = v.getRootView().getWidth();
+                      boolean onScreen = pos[0] >= 0 && pos[0] + w <= screen;
+                      if (sized && onScreen && (n.contains("icon") || n.contains("bubbletext"))) {
+                          out.add(v);
+                          return;
+                      }
+                      if (v instanceof ViewGroup) {
+                          ViewGroup g = (ViewGroup) v;
+                          for (int i = 0; i < g.getChildCount(); i++) find(g.getChildAt(i), out);
+                      }
+                  }
+
+                  void dump(View v, int depth) {
+                      XposedBridge.log("ShakeFall: " + depth + " " + v.getClass().getName()
+                              + " " + v.getWidth() + "x" + v.getHeight());
+                      if (v instanceof ViewGroup) {
+                          ViewGroup g = (ViewGroup) v;
+                          for (int i = 0; i < g.getChildCount(); i++) dump(g.getChildAt(i), depth + 1);
+                      }
+                  }
+
+                  void unclip(View v) {
+                      ViewParent p = v.getParent();
+                      while (p instanceof ViewGroup) {
+                          ViewGroup g = (ViewGroup) p;
+                          g.setClipChildren(false);
+                          g.setClipToPadding(false);
+                          p = g.getParent();
+                      }
+                  }
+
+                  @Override
+                  public void doFrame(long ns) {
+                      if (bodies.isEmpty()) return;
+                      float dt = lastFrame == 0 ? 0.016f : Math.min((ns - lastFrame) / 1e9f, 0.032f);
+                      lastFrame = ns;
+                      for (Body b : bodies) {
+                          b.vy += 1800 * dp * dt;
+                          b.vx += tiltX * 120 * dp * dt;
+                          b.x += b.vx * dt;
+                          b.y += b.vy * dt;
+                          if (b.y > b.floor) {
+                              b.y = b.floor;
+                              b.vy = -b.vy * 0.45f;
+                              b.vx *= 0.92f;
+                              b.spin *= 0.8f;
+                          }
+                          if (b.x < b.minX) { b.x = b.minX; b.vx = -b.vx * 0.6f; }
+                          if (b.x > b.maxX) { b.x = b.maxX; b.vx = -b.vx * 0.6f; }
+                          b.v.setTranslationX(b.x);
+                          b.v.setTranslationY(b.y);
+                          b.v.setRotation(b.v.getRotation() + b.spin * dt);
+                      }
+                      if (SystemClock.uptimeMillis() - fallStart > 7000) restore();
+                      else Choreographer.getInstance().postFrameCallback(this);
+                  }
+
+                  void restore() {
+                      Choreographer.getInstance().removeFrameCallback(this);
+                      for (Body b : bodies) {
+                          b.v.animate().translationX(b.startX).translationY(b.startY)
+                                  .rotation(b.startR).setDuration(350).start();
+                      }
+                      bodies.clear();
+                  }
+              }
+          }
+          EOF
+
+      - name: Build
+        run: gradle :app:assembleDebug --no-daemon
+
+      - name: Pack module
+        run: |
+          mkdir module
+          cp app/build/outputs/apk/debug/app-debug.apk module/ShakeFall.apk
+
+          cat > module/module.prop <<'EOF'
+          id=shakefall
+          name=ShakeFall
+          version=0.1
+          versionCode=1
+          author=me
+          description=Shake to drop icons (needs LSPosed)
+          EOF
+
+          cat > module/customize.sh <<'EOF'
+          cp "$MODPATH/ShakeFall.apk" /data/local/tmp/shakefall.apk
+          chmod 644 /data/local/tmp/shakefall.apk
+          if pm install -r /data/local/tmp/shakefall.apk; then
+            ui_print "APK installed. Enable ShakeFall in LSPosed"
+          else
+            abort "APK install failed"
+          fi
+          rm -f /data/local/tmp/shakefall.apk
+          EOF
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ShakeFall-module
+          path: module/
