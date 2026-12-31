@@ -1,0 +1,312 @@
+name: build
+on: [push, workflow_dispatch]
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Generate project
+        run: |
+          mkdir -p app/src/main/java/com/shake/launcher
+          cat > settings.gradle <<'EOF'
+          pluginManagement {
+              repositories { google(); mavenCentral(); gradlePluginPortal() }
+          }
+          dependencyResolutionManagement {
+              repositories { google(); mavenCentral() }
+          }
+          include ':app'
+          EOF
+          cat > app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.7.3' }
+          android {
+              namespace 'com.shake.launcher'
+              compileSdk 35
+              defaultConfig {
+                  applicationId 'com.shake.launcher'
+                  minSdk 29
+                  targetSdk 35
+                  versionCode 1
+                  versionName '0.1'
+              }
+          }
+          EOF
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <queries>
+                  <intent>
+                      <action android:name="android.intent.action.MAIN"/>
+                      <category android:name="android.intent.category.LAUNCHER"/>
+                  </intent>
+              </queries>
+              <application android:label="ShakeFall">
+                  <activity
+                      android:name=".Home"
+                      android:exported="true"
+                      android:launchMode="singleTask"
+                      android:screenOrientation="portrait"
+                      android:theme="@android:style/Theme.Wallpaper.NoTitleBar">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN"/>
+                          <category android:name="android.intent.category.HOME"/>
+                          <category android:name="android.intent.category.DEFAULT"/>
+                      </intent-filter>
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN"/>
+                          <category android:name="android.intent.category.LAUNCHER"/>
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF
+          cat > app/src/main/java/com/shake/launcher/Home.java <<'EOF'
+          package com.shake.launcher;
+
+          import android.app.Activity;
+          import android.content.ComponentName;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.content.pm.PackageManager;
+          import android.content.pm.ResolveInfo;
+          import android.graphics.Color;
+          import android.graphics.drawable.Drawable;
+          import android.hardware.Sensor;
+          import android.hardware.SensorEvent;
+          import android.hardware.SensorEventListener;
+          import android.hardware.SensorManager;
+          import android.os.Bundle;
+          import android.os.SystemClock;
+          import android.text.TextUtils;
+          import android.view.Choreographer;
+          import android.view.Gravity;
+          import android.view.MotionEvent;
+          import android.widget.FrameLayout;
+          import android.widget.ScrollView;
+          import android.widget.TextView;
+
+          import java.util.ArrayList;
+          import java.util.Collections;
+          import java.util.List;
+          import java.util.Random;
+
+          public class Home extends Activity implements SensorEventListener, Choreographer.FrameCallback {
+
+              static class Body {
+                  TextView v;
+                  float x, y, vx, vy, baseX, baseY;
+              }
+
+              final List<TextView> icons = new ArrayList<>();
+              final List<Body> bodies = new ArrayList<>();
+              final Random rnd = new Random();
+              ScrollView scroll;
+              FrameLayout content;
+              SensorManager sm;
+              float dp, tiltX;
+              int cellW, cellH, count = -1;
+              long lastShake, lastFrame;
+
+              @Override
+              protected void onCreate(Bundle s) {
+                  super.onCreate(s);
+                  dp = getResources().getDisplayMetrics().density;
+                  cellW = getResources().getDisplayMetrics().widthPixels / 4;
+                  cellH = (int) (104 * dp);
+                  sm = (SensorManager) getSystemService(Context.SENSOR_SERVICE);
+
+                  content = new FrameLayout(this);
+                  scroll = new ScrollView(this) {
+                      @Override
+                      public boolean onInterceptTouchEvent(MotionEvent e) {
+                          return bodies.isEmpty() && super.onInterceptTouchEvent(e);
+                      }
+
+                      @Override
+                      public boolean onTouchEvent(MotionEvent e) {
+                          return bodies.isEmpty() && super.onTouchEvent(e);
+                      }
+                  };
+                  scroll.addView(content);
+
+                  FrameLayout root = new FrameLayout(this);
+                  root.setFitsSystemWindows(true);
+                  root.addView(scroll);
+                  setContentView(root);
+              }
+
+              void load() {
+                  PackageManager pm = getPackageManager();
+                  Intent q = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER);
+                  List<ResolveInfo> apps = pm.queryIntentActivities(q, 0);
+                  if (apps.size() == count) return;
+                  count = apps.size();
+                  Collections.sort(apps, new ResolveInfo.DisplayNameComparator(pm));
+
+                  content.removeAllViews();
+                  icons.clear();
+                  int size = (int) (56 * dp);
+                  for (int i = 0; i < apps.size(); i++) {
+                      ResolveInfo r = apps.get(i);
+                      final ComponentName cn = new ComponentName(r.activityInfo.packageName, r.activityInfo.name);
+                      TextView t = new TextView(this);
+                      Drawable d = r.loadIcon(pm);
+                      d.setBounds(0, 0, size, size);
+                      t.setCompoundDrawables(null, d, null, null);
+                      t.setText(r.loadLabel(pm));
+                      t.setTextColor(Color.WHITE);
+                      t.setShadowLayer(4 * dp, 0, dp, Color.BLACK);
+                      t.setTextSize(12);
+                      t.setGravity(Gravity.CENTER_HORIZONTAL);
+                      t.setSingleLine(true);
+                      t.setEllipsize(TextUtils.TruncateAt.END);
+                      t.setOnClickListener(v -> {
+                          Intent open = new Intent(Intent.ACTION_MAIN)
+                                  .addCategory(Intent.CATEGORY_LAUNCHER)
+                                  .setComponent(cn)
+                                  .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                          try {
+                              startActivity(open);
+                          } catch (Exception ignored) {
+                          }
+                      });
+                      FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(cellW, cellH);
+                      lp.leftMargin = (i % 4) * cellW;
+                      lp.topMargin = (i / 4) * cellH;
+                      content.addView(t, lp);
+                      icons.add(t);
+                  }
+              }
+
+              @Override
+              protected void onResume() {
+                  super.onResume();
+                  load();
+                  Sensor a = sm.getDefaultSensor(Sensor.TYPE_ACCELEROMETER);
+                  sm.registerListener(this, a, SensorManager.SENSOR_DELAY_GAME);
+              }
+
+              @Override
+              protected void onPause() {
+                  sm.unregisterListener(this);
+                  restore();
+                  super.onPause();
+              }
+
+              @Override
+              public void onBackPressed() {
+                  restore();
+              }
+
+              @Override
+              public void onSensorChanged(SensorEvent e) {
+                  float x = e.values[0], y = e.values[1], z = e.values[2];
+                  tiltX = -x;
+                  double g = Math.sqrt(x * x + y * y + z * z) / SensorManager.GRAVITY_EARTH;
+                  long now = SystemClock.uptimeMillis();
+                  if (g > 2.2 && now - lastShake > 1000) {
+                      lastShake = now;
+                      if (bodies.isEmpty()) drop(); else restore();
+                  }
+              }
+
+              @Override
+              public void onAccuracyChanged(Sensor s, int acc) {
+              }
+
+              void drop() {
+                  int top = scroll.getScrollY();
+                  int bottom = top + scroll.getHeight();
+                  for (TextView v : icons) {
+                      if (v.getBottom() <= top || v.getTop() >= bottom) continue;
+                      v.animate().cancel();
+                      Body b = new Body();
+                      b.v = v;
+                      b.baseX = v.getLeft();
+                      b.baseY = v.getTop();
+                      b.x = b.baseX;
+                      b.y = b.baseY;
+                      b.vx = (rnd.nextFloat() - 0.5f) * 300 * dp;
+                      b.vy = -rnd.nextFloat() * 200 * dp;
+                      bodies.add(b);
+                  }
+                  lastFrame = 0;
+                  Choreographer.getInstance().postFrameCallback(this);
+              }
+
+              @Override
+              public void doFrame(long ns) {
+                  if (bodies.isEmpty()) return;
+                  float dt = lastFrame == 0 ? 0.016f : Math.min((ns - lastFrame) / 1e9f, 0.032f);
+                  lastFrame = ns;
+                  float floor = scroll.getScrollY() + scroll.getHeight() - cellH;
+                  float right = scroll.getWidth() - cellW;
+                  for (Body b : bodies) {
+                      b.vy += 1800 * dp * dt;
+                      b.vx += tiltX * 150 * dp * dt;
+                      b.x += b.vx * dt;
+                      b.y += b.vy * dt;
+                  }
+                  float min = 68 * dp;
+                  for (int pass = 0; pass < 3; pass++) {
+                      for (int i = 0; i < bodies.size(); i++) {
+                          for (int j = i + 1; j < bodies.size(); j++) {
+                              Body a = bodies.get(i), b = bodies.get(j);
+                              float dx = b.x - a.x, dy = b.y - a.y;
+                              float dist = (float) Math.sqrt(dx * dx + dy * dy);
+                              if (dist >= min || dist == 0) continue;
+                              float nx = dx / dist, ny = dy / dist, push = (min - dist) / 2;
+                              a.x -= nx * push;
+                              a.y -= ny * push;
+                              b.x += nx * push;
+                              b.y += ny * push;
+                              float rel = (b.vx - a.vx) * nx + (b.vy - a.vy) * ny;
+                              if (rel < 0) {
+                                  a.vx += nx * rel * 0.6f;
+                                  a.vy += ny * rel * 0.6f;
+                                  b.vx -= nx * rel * 0.6f;
+                                  b.vy -= ny * rel * 0.6f;
+                              }
+                          }
+                      }
+                      for (Body b : bodies) {
+                          if (b.y > floor) {
+                              b.y = floor;
+                              if (b.vy > 0) b.vy = -b.vy * 0.35f;
+                              b.vx *= 0.97f;
+                          }
+                          if (b.x < 0) { b.x = 0; b.vx = Math.abs(b.vx) * 0.5f; }
+                          if (b.x > right) { b.x = right; b.vx = -Math.abs(b.vx) * 0.5f; }
+                      }
+                  }
+                  for (Body b : bodies) {
+                      b.v.setTranslationX(b.x - b.baseX);
+                      b.v.setTranslationY(b.y - b.baseY);
+                  }
+                  Choreographer.getInstance().postFrameCallback(this);
+              }
+
+              void restore() {
+                  Choreographer.getInstance().removeFrameCallback(this);
+                  for (Body b : bodies) {
+                      b.v.animate().translationX(0).translationY(0).setDuration(350).start();
+                  }
+                  bodies.clear();
+              }
+          }
+          EOF
+
+      - name: Build
+        run: gradle :app:assembleDebug --no-daemon
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ShakeFall-launcher
+          path: app/build/outputs/apk/debug/app-debug.apk
